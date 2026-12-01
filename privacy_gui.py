@@ -3,9 +3,11 @@
 import html
 import hmac
 import json
+import os
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,10 +45,62 @@ class AgentController:
         self.state = "ready"
         self.output = ""
         self.exit_code: int | None = None
+        self.app_queue: list[dict] = []
+        self.queue_phase = "idle"
+        self.queue_selected_index: int | None = None
+        self.queue_running_index: int | None = None
+        self.pending_queue_control: dict | None = None
+        self.queue_control_dir: Path | None = None
+        self.queue_control_file: Path | None = None
+        self.queue_run_outcome: str | None = None
+        self.queue_error: str | None = None
 
     def _append_output(self, text: str):
         with self.lock:
             self.output = (self.output + text)[-MAX_OUTPUT_CHARS:]
+
+    def _next_pending_index(self, start: int) -> int | None:
+        if not self.app_queue:
+            return None
+        for offset in range(1, len(self.app_queue) + 1):
+            index = (start + offset) % len(self.app_queue)
+            if self.app_queue[index]["status"] == "pending":
+                return index
+        return None
+
+    def _cleanup_queue_control(self):
+        if self.queue_control_dir is not None:
+            import shutil
+            shutil.rmtree(self.queue_control_dir)
+            self.queue_control_dir = None
+            self.queue_control_file = None
+
+    def _finish_queue_run(self, code: int):
+        index = self.queue_running_index
+        control = self.pending_queue_control
+        if index is None:
+            return
+        finished = code == 0 and self.queue_run_outcome == "finished"
+        if control is None:
+            self.app_queue[index]["status"] = "completed" if finished else "failed"
+            self.queue_selected_index = self._next_pending_index(index)
+        elif finished:
+            self.app_queue[index]["status"] = "completed"
+            self.queue_selected_index = (
+                control["index"] if control["action"] == "jump"
+                else self._next_pending_index(index)
+            )
+        elif control["action"] == "skip":
+            self.app_queue[index]["status"] = "skipped"
+            self.queue_selected_index = self._next_pending_index(index)
+        else:
+            self.app_queue[index]["status"] = "pending"
+            self.queue_selected_index = control["index"]
+        self.queue_running_index = None
+        self.pending_queue_control = None
+        self._cleanup_queue_control()
+        if all(app["status"] in {"completed", "skipped"} for app in self.app_queue):
+            self.queue_phase = "complete"
 
     def _read_output(self, process: subprocess.Popen[str]):
         if process.stdout is None:
@@ -67,6 +121,11 @@ class AgentController:
                         self.state = "waiting"
                 prompt_tail = ""
             elif char == "\n":
+                if pending.startswith("Run "):
+                    with self.lock:
+                        parts = pending.strip().split()
+                        if len(parts) > 1:
+                            self.queue_run_outcome = parts[1]
                 self._append_output(pending)
                 pending = ""
                 prompt_tail = ""
@@ -79,6 +138,7 @@ class AgentController:
                 self.process = None
                 self.exit_code = code
                 self.state = "finished" if code == 0 else "failed"
+                self._finish_queue_run(code)
 
     def start(self, persona_name: str | None = None, condition: str | None = None,
               self_test: bool = False):
@@ -115,6 +175,142 @@ class AgentController:
             self.state = "running"
             threading.Thread(target=self._read_output, args=(process,), daemon=True).start()
 
+    def prepare_queue(self):
+        if self.os_name != "macOS":
+            raise ValueError("The installed-app queue is available only on macOS.")
+        with self.lock:
+            if self.process is not None and self.process.poll() is None:
+                raise ValueError("Wait for the current agent run to finish first.")
+            if self.queue_phase == "preparing":
+                raise ValueError("The app queue is already being prepared.")
+            self.queue_phase = "preparing"
+            self.queue_error = None
+            self.app_queue = []
+            self.queue_selected_index = None
+            self.output = ""
+            self.state = "preparing"
+        threading.Thread(target=self._prepare_queue_worker, daemon=True).start()
+
+    def _set_queue_error(self, error: Exception):
+        with self.lock:
+            self.queue_phase = "failed"
+            self.queue_error = str(error)
+            self.state = "failed"
+
+    def _prepare_queue_worker(self):
+        try:
+            from dotenv import load_dotenv
+            import anthropic
+            from macos_app_queue import discover_macos_apps, propose_privacy_queue
+
+            load_dotenv(PROJECT_DIR / ".env")
+            if not os.environ.get("ANTHROPIC_API_KEY"):
+                raise ValueError("Set ANTHROPIC_API_KEY in .env or the environment before planning.")
+            inventory = discover_macos_apps()
+            client = anthropic.Anthropic()
+            queue = propose_privacy_queue(client, inventory, "claude-opus-5-5")
+        except (ImportError, OSError, ValueError) as error:
+            self._set_queue_error(error)
+            return
+        except anthropic.APIError as error:
+            self._set_queue_error(error)
+            return
+
+        with self.lock:
+            self.app_queue = [{**app, "status": "pending"} for app in queue]
+            self.queue_selected_index = 0 if self.app_queue else None
+            self.queue_phase = "ready"
+            self.state = "ready"
+            self.output = f"Prepared a queue of {len(queue)} privacy-relevant apps.\n"
+
+    def _write_queue_control(self, control: dict):
+        if self.queue_control_file is None:
+            raise ValueError("No app queue run is active.")
+        temporary = self.queue_control_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(control), encoding="utf-8")
+        temporary.replace(self.queue_control_file)
+        self.pending_queue_control = control
+
+    def select_queue_item(self, index: int):
+        with self.lock:
+            if self.queue_phase not in {"ready", "complete"} or self.queue_running_index is not None:
+                raise ValueError("Wait for the current app run to stop before selecting an app.")
+            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(self.app_queue):
+                raise ValueError("Choose an app from the prepared queue.")
+            self.queue_selected_index = index
+
+    def jump_to_queue_item(self, index: int):
+        with self.lock:
+            if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(self.app_queue):
+                raise ValueError("Choose an app from the prepared queue.")
+            if self.queue_running_index is not None:
+                if self.pending_queue_control is not None:
+                    raise ValueError("An app queue control is already waiting to be applied.")
+                self._write_queue_control({"action": "jump", "index": index})
+                self.queue_selected_index = index
+                return
+            self.queue_selected_index = index
+
+    def skip_queue_item(self):
+        with self.lock:
+            index = self.queue_running_index
+            if index is not None:
+                if self.pending_queue_control is not None:
+                    raise ValueError("An app queue control is already waiting to be applied.")
+                self._write_queue_control({"action": "skip"})
+                return
+            index = self.queue_selected_index
+            if index is None or not self.app_queue:
+                raise ValueError("There is no selected app to skip.")
+            self.app_queue[index]["status"] = "skipped"
+            self.queue_selected_index = self._next_pending_index(index)
+            if self.queue_selected_index is None:
+                self.queue_phase = "complete"
+
+    def start_queue_item(self, persona_name: str | None, condition: str | None):
+        with self.lock:
+            if self.process is not None and self.process.poll() is None:
+                raise ValueError("An agent process is already running.")
+            if self.queue_phase not in {"ready", "complete"} or self.queue_selected_index is None:
+                raise ValueError("Prepare a queue and select an app first.")
+            persona = next((path for path in self.personas if path.name == persona_name), None)
+            if persona is None:
+                raise ValueError("Choose one of the available privacy profiles.")
+            if condition not in CONDITIONS:
+                raise ValueError("Choose a valid run mode.")
+            index = self.queue_selected_index
+            app = self.app_queue[index]
+            self.queue_control_dir = Path(tempfile.mkdtemp(prefix="privacy-agent-queue-"))
+            self.queue_control_file = self.queue_control_dir / "control.json"
+            command = [
+                sys.executable, "-u", str(self.runner_path),
+                "--persona", str(persona),
+                "--condition", condition,
+                "--countdown", "2",
+                "--target-app-name", app["name"],
+                "--target-app-path", app["path"],
+                "--target-app-category", app["category"],
+                "--control-file", str(self.queue_control_file),
+            ]
+            try:
+                process = subprocess.Popen(
+                    command, cwd=PROJECT_DIR, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
+                )
+            except OSError:
+                self._cleanup_queue_control()
+                raise
+            self.app_queue[index]["status"] = "running"
+            self.queue_running_index = index
+            self.pending_queue_control = None
+            self.queue_run_outcome = None
+            self.process = process
+            self.state = "running"
+            self.exit_code = None
+            self.output = ""
+            threading.Thread(target=self._read_output, args=(process,), daemon=True).start()
+
     def stop(self):
         with self.lock:
             process = self.process
@@ -149,6 +345,15 @@ class AgentController:
                 "output": self.output,
                 "exit_code": self.exit_code,
                 "os_name": self.os_name,
+                "queue_phase": self.queue_phase,
+                "queue_error": self.queue_error,
+                "queue_selected_index": self.queue_selected_index,
+                "queue_running_index": self.queue_running_index,
+                "queue_control_pending": self.pending_queue_control is not None,
+                "queue": [
+                    {key: app[key] for key in ("name", "bundle_id", "category", "reason", "status")}
+                    for app in self.app_queue
+                ],
             }
 
     def open_runs(self):
@@ -167,7 +372,7 @@ class LocalHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
 
-def make_page(token: str, personas: list[Path], os_name: str) -> bytes:
+def make_page(token: str, personas: list[Path], os_name: str, is_macos: bool = False) -> bytes:
     options = "".join(
         f'<option value="{html.escape(path.name, quote=True)}">'
         f'{html.escape(path.stem.replace("_", " ").title())}</option>'
@@ -215,6 +420,16 @@ def make_page(token: str, personas: list[Path], os_name: str) -> bytes:
     .answer { display: none; gap: 8px; margin-top: 11px; }
     .answer.visible { display: flex; }
     .answer input { flex: 1; }
+    .queue[hidden] { display: none; }
+    .queue-list { display: grid; gap: 8px; margin-top: 13px; }
+    .queue-item { display: flex; align-items: center; gap: 12px; padding: 11px 12px; border: 1px solid #e7eaf0; border-radius: 10px; }
+    .queue-item.selected { border-color: #6b63e8; background: #f7f6ff; }
+    .queue-item.running { border-color: #d59029; background: #fffaf0; }
+    .queue-copy { min-width: 0; flex: 1; }
+    .queue-name { font-size: 13px; font-weight: 650; }
+    .queue-detail { margin-top: 3px; color: #69758b; font-size: 11px; line-height: 1.4; }
+    .queue-status { color: #68758c; font-size: 11px; white-space: nowrap; }
+    .queue-item button { min-height: 34px; padding: 7px 10px; }
     .foot { display: flex; justify-content: space-between; gap: 12px; margin-top: 12px; color: #758198; font-size: 11px; }
     @media (max-width: 560px) { body { padding: 16px 10px; } .hero { padding: 22px; } .grid { grid-template-columns: 1fr; } .card { padding: 17px; } .foot { flex-direction: column; } }
   </style>
@@ -244,15 +459,27 @@ def make_page(token: str, personas: list[Path], os_name: str) -> bytes:
     <p class="hint" id="mode-hint">Claude returns instructions; it will not click or type.</p>
     <div class="warning">
       <strong>Use a disposable test VM only</strong>
-      Runs send screenshots to Anthropic. Active modes can change settings. During the 5-second countdown, minimize this browser window.
+      Runs send screenshots to Anthropic. Active modes can change settings. During the countdown, minimize this browser window.
     </div>
     <div class="actions">
-      <button class="primary" id="start">Start agent</button>
+      <button class="primary" id="start">__START_LABEL__</button>
       <button id="selftest">Screen self-test (no API)</button>
       <button class="danger" id="stop" disabled>Stop</button>
       <span class="spacer"></span>
       <button id="open-runs">Open runs folder</button>
     </div>
+  </section>
+  <section class="card queue" id="queue-card" hidden>
+    <div class="activity-head">
+      <h2>App queue</h2>
+      <span class="status" id="queue-status">Not prepared</span>
+    </div>
+    <p class="hint">Queue planning sends installed app names and bundle IDs to Anthropic, not app paths. Each app run sends screenshots; active modes are instructed to change privacy settings in the selected app only.</p>
+    <div class="actions">
+      <button class="primary" id="start-selected" disabled>Start selected app</button>
+      <button id="skip-selected" disabled>Skip selected app</button>
+    </div>
+    <div class="queue-list" id="queue-list"></div>
   </section>
   <section class="card">
     <div class="activity-head">
@@ -272,6 +499,7 @@ def make_page(token: str, personas: list[Path], os_name: str) -> bytes:
 </main>
 <script>
 const TOKEN = __TOKEN__;
+const IS_MACOS = __IS_MACOS__;
 const output = document.querySelector("#output");
 const statusText = document.querySelector("#status");
 const dot = document.querySelector("#dot");
@@ -280,6 +508,7 @@ const answerInput = document.querySelector("#answer");
 const conditionSelect = document.querySelector("#condition");
 const modeHint = document.querySelector("#mode-hint");
 let lastOutput = "";
+let lastQueueRender = "";
 let pollTimer;
 
 async function request(path, body) {
@@ -310,11 +539,81 @@ function updateModeHint() {
 }
 conditionSelect.addEventListener("change", updateModeHint);
 
+async function renderQueue(data, busy) {
+  const card = document.querySelector("#queue-card");
+  if (!IS_MACOS) return;
+  card.hidden = data.queue_phase === "idle";
+  const queueStatus = document.querySelector("#queue-status");
+  const runningApp = data.queue[data.queue_running_index];
+  queueStatus.textContent = data.queue_error
+    ? `Queue failed: ${data.queue_error}`
+    : runningApp
+      ? (data.queue_control_pending
+        ? "Applying your switch at the next safe boundary"
+        : `Running ${runningApp.name}`)
+      : ({
+        preparing: "Planning privacy-relevant apps…",
+        ready: "Choose an app to start",
+        complete: "Queue complete",
+        failed: "Queue planning failed",
+      }[data.queue_phase] || "Not prepared");
+  const selected = data.queue_selected_index;
+  const canControl = data.queue_phase === "ready" || data.queue_phase === "complete";
+  document.querySelector("#start-selected").disabled =
+    busy || selected === null || !data.queue.length;
+  document.querySelector("#skip-selected").disabled =
+    (selected === null && data.queue_running_index === null) ||
+    (!canControl && data.queue_running_index === null) ||
+    data.queue_control_pending;
+  const renderKey = JSON.stringify([
+    data.queue, selected, data.queue_running_index, busy, data.queue_control_pending,
+  ]);
+  if (renderKey === lastQueueRender) return;
+  lastQueueRender = renderKey;
+  const list = document.querySelector("#queue-list");
+  list.replaceChildren();
+  const labels = {
+    system_settings: "System Settings",
+    browser: "Browser",
+    built_in: "Built-in app",
+    other: "Other app",
+  };
+  data.queue.forEach((app, index) => {
+    const row = document.createElement("div");
+    row.className = "queue-item";
+    if (index === selected) row.classList.add("selected");
+    if (index === data.queue_running_index) row.classList.add("running");
+    const copy = document.createElement("div");
+    copy.className = "queue-copy";
+    const name = document.createElement("div");
+    name.className = "queue-name";
+    name.textContent = app.name;
+    const detail = document.createElement("div");
+    detail.className = "queue-detail";
+    detail.textContent = `${labels[app.category] || app.category} · ${app.reason}`;
+    copy.append(name, detail);
+    const status = document.createElement("span");
+    status.className = "queue-status";
+    status.textContent = app.status;
+    const button = document.createElement("button");
+    button.textContent = busy ? "Jump here" : (index === selected ? "Selected" : "Select");
+    button.disabled = data.queue_control_pending || (!busy && index === selected);
+    button.addEventListener("click", async () => {
+      try {
+        await request(busy ? "/api/queue/jump" : "/api/queue/select", { index });
+      } catch (error) { showError(error); }
+    });
+    row.append(copy, status, button);
+    list.append(row);
+  });
+}
+
 async function poll() {
   try {
     const data = await request("/api/status");
-    const busy = ["running", "waiting", "stopping"].includes(data.state);
-    document.querySelector("#start").disabled = busy || !document.querySelector("#persona").value;
+    const busy = ["running", "waiting", "stopping", "preparing"].includes(data.state);
+    document.querySelector("#start").disabled =
+      busy || (!IS_MACOS && !document.querySelector("#persona").value);
     document.querySelector("#selftest").disabled = busy;
     document.querySelector("#stop").disabled = !busy;
     document.querySelector("#persona").disabled = busy;
@@ -322,6 +621,7 @@ async function poll() {
     answerForm.classList.toggle("visible", data.state === "waiting");
     statusText.textContent = {
       ready: `Ready - ${data.os_name}`,
+      preparing: "Planning app queue",
       running: "Agent running",
       waiting: "Waiting for your answer",
       stopping: "Stopping",
@@ -329,6 +629,7 @@ async function poll() {
       failed: `Finished with exit code ${data.exit_code}`,
     }[data.state] || data.state;
     dot.className = `dot ${data.state}`;
+    await renderQueue(data, busy);
     if (data.output !== lastOutput) {
       const follow = output.scrollTop + output.clientHeight >= output.scrollHeight - 24;
       output.textContent = data.output || "No output yet.";
@@ -343,6 +644,13 @@ async function poll() {
 
 document.querySelector("#start").addEventListener("click", async () => {
   const mode = conditionSelect.value;
+  if (IS_MACOS) {
+    const details = "Queue planning sends installed app names and bundle IDs to Anthropic. Later app runs send screenshots; active modes can change privacy settings in the selected app.";
+    if (!window.confirm(`${details}\n\nContinue only inside a disposable test VM?`)) return;
+    try { await request("/api/queue/prepare", {}); }
+    catch (error) { showError(error); }
+    return;
+  }
   const details = mode === "advice"
     ? "This sends screenshots to Anthropic and returns instructions without controlling the computer."
     : "This sends screenshots to Anthropic and can control the mouse and keyboard to change settings.";
@@ -353,6 +661,21 @@ document.querySelector("#start").addEventListener("click", async () => {
       condition: mode,
     });
   } catch (error) { showError(error); }
+});
+
+document.querySelector("#start-selected").addEventListener("click", async () => {
+  if (!window.confirm("Start the selected app? The agent is instructed to change privacy settings only in that app. Continue only inside a disposable test VM.")) return;
+  try {
+    await request("/api/queue/start", {
+      persona: document.querySelector("#persona").value,
+      condition: conditionSelect.value,
+    });
+  } catch (error) { showError(error); }
+});
+
+document.querySelector("#skip-selected").addEventListener("click", async () => {
+  try { await request("/api/queue/skip", {}); }
+  catch (error) { showError(error); }
 });
 
 document.querySelector("#selftest").addEventListener("click", async () => {
@@ -397,6 +720,8 @@ poll();
         page.replace("__OS_NAME__", html.escape(os_name))
         .replace("__PERSONA_OPTIONS__", options)
         .replace("__TOKEN__", json.dumps(token))
+        .replace("__IS_MACOS__", json.dumps(is_macos))
+        .replace("__START_LABEL__", "Plan app queue" if is_macos else "Start agent")
     )
     return page.encode("utf-8")
 
@@ -483,6 +808,16 @@ class RequestHandler(BaseHTTPRequestHandler):
         try:
             if route == "/api/start":
                 self.server.controller.start(data.get("persona"), data.get("condition"))
+            elif route == "/api/queue/prepare":
+                self.server.controller.prepare_queue()
+            elif route == "/api/queue/select":
+                self.server.controller.select_queue_item(data.get("index"))
+            elif route == "/api/queue/start":
+                self.server.controller.start_queue_item(data.get("persona"), data.get("condition"))
+            elif route == "/api/queue/skip":
+                self.server.controller.skip_queue_item()
+            elif route == "/api/queue/jump":
+                self.server.controller.jump_to_queue_item(data.get("index"))
             elif route == "/api/selftest":
                 self.server.controller.start(self_test=True)
             elif route == "/api/stop":
@@ -519,7 +854,9 @@ class AgentHTTPServer(ThreadingHTTPServer):
     def __init__(self, address, handler, controller, token):
         self.controller = controller
         self.token = token
-        self.page = make_page(token, controller.personas, controller.os_name)
+        self.page = make_page(
+            token, controller.personas, controller.os_name, is_macos=sys.platform == "darwin"
+        )
         super().__init__(address, handler)
 
 

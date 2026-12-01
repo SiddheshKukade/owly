@@ -58,12 +58,23 @@ stays visible while the cursor moves.
 
 After installing the project dependencies, run `python privacy_gui.py` (use
 `python3` on macOS/Linux). It opens a local launcher in your default browser;
-it uses only Python's standard library. Choose a persona and run mode, start a
-local screen self-test, view run output, stop an active run, or open the output
-folder. The self-test does not call the API or interact with the screen.
+the local web server uses Python's standard library. Choose a persona and run
+mode, start a local screen self-test, view run output, stop an active run, or
+open the output folder. The self-test does not call the API or interact with
+the screen.
+
+On macOS, **Plan app queue** asks Claude to choose privacy-relevant apps from
+the installed-app inventory. App names and bundle IDs are sent to Anthropic
+for this planning request; local app paths are not. System Settings is listed
+first, followed by installed browsers and other privacy-relevant apps. Select
+an app and start it when ready. After each app, the queue pauses so you can
+start another app, skip one, or jump to a different app. Skip and jump during
+a run take effect at the next safe action-batch boundary. Each run is prompted
+to change privacy settings in the selected app only.
+
 Starting an agent run requires confirmation; use it only in a disposable test
 VM because screenshots are sent to Anthropic and active modes can change
-settings. Minimize the browser during the agent's 5-second countdown.
+settings. Minimize the browser during the agent's countdown.
 
 ## One experiment run
 

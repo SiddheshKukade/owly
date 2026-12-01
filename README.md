@@ -1,3 +1,5 @@
+[https://youtu.be/7AUqQ5GYuZ8](https://youtu.be/7AUqQ5GYuZ8)
+
 # Privacy-settings agent
 
 Claude operates a computer through screenshots, mouse, and keyboard (the Claude API

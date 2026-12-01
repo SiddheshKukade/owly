@@ -47,6 +47,13 @@ Shared by all: `agent_core.py` (the agent loop) and `personas/`.
 
 Before an experiment, take a clean VM snapshot when using a VM.
 
+On macOS, the agent briefly shows activity messages, cursor-action labels, and
+typed text in a floating, click-through bubble near the pointer. Private
+reasoning is not shown verbatim; the bubble uses a short status such as
+"Reviewing the screen" instead. Messages stay visible for about 2.6 seconds
+with a typewriter reveal, smooth movement, and a fade. The activity message
+stays visible while the cursor moves.
+
 ## Desktop launcher
 
 After installing the project dependencies, run `python privacy_gui.py` (use

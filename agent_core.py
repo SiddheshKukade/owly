@@ -36,6 +36,9 @@ class OSProfile:
     vscroll: Callable[[int], None]             # positive = up, in wheel notches
     hscroll: Callable[[int], None]             # positive = left, in wheel notches
     win_key: str = "win"                       # pyautogui name for Super / Windows key
+    type_text: Callable[[str], None] | None = None
+    cursor_status: Callable[[str], None] | None = None
+    activity_status: Callable[[str], None] | None = None
 
 
 def system_prompts(os_name: str) -> dict[str, str]:
@@ -173,6 +176,18 @@ class Executor:
             else:
                 pyautogui.click(clicks=clicks, interval=0.08, button=button)
         self.with_modifiers(inp.get("text"), do)
+        if self.os.cursor_status is not None:
+            if button == "right":
+                label = "Right-click"
+            elif button == "middle":
+                label = "Middle-click"
+            elif clicks == 2:
+                label = "Double-click"
+            elif clicks >= 3:
+                label = "Triple-click"
+            else:
+                label = "Click"
+            self.os.cursor_status(label)
         return "OK"
 
     def run(self, name: str, inp: dict):
@@ -201,15 +216,23 @@ class Executor:
                 pyautogui.moveTo(ex, ey, duration=0.4)
                 pyautogui.mouseUp()
             self.with_modifiers(inp.get("text"), drag)
+            if self.os.cursor_status is not None:
+                self.os.cursor_status("Drag")
             return "OK"
         if name == "mouse_move":
             pyautogui.moveTo(*s.to_screen(inp["coordinate"]))
+            if self.os.cursor_status is not None:
+                self.os.cursor_status("Move")
             return "OK"
         if name == "left_mouse_down":
             pyautogui.mouseDown()
+            if self.os.cursor_status is not None:
+                self.os.cursor_status("Mouse down")
             return "OK"
         if name == "left_mouse_up":
             pyautogui.mouseUp()
+            if self.os.cursor_status is not None:
+                self.os.cursor_status("Mouse up")
             return "OK"
         if name == "cursor_position":
             x, y = pyautogui.position()
@@ -225,12 +248,17 @@ class Executor:
             else:
                 n = amount if direction == "left" else -amount
                 self.with_modifiers(inp.get("text"), lambda: self.os.hscroll(n))
+            if self.os.cursor_status is not None:
+                self.os.cursor_status(f"Scroll {direction}")
             return "OK"
         if name == "type":
             text = inp["text"]
             if not text.isascii():
                 raise ValueError("non-ASCII text cannot be typed by this executor")
-            pyautogui.write(text, interval=0.02)
+            if self.os.type_text is None:
+                pyautogui.write(text, interval=0.02)
+            else:
+                self.os.type_text(text)
             return "OK"
         if name == "key":
             keys = self.keys(inp["text"])
@@ -341,6 +369,26 @@ def main(os_profile: OSProfile, doc: str):
             "screen": [screen.width, screen.height], "sent": [screen.sent_w, screen.sent_h],
             "start": dt.datetime.now().isoformat(timespec="seconds")}
 
+    if os_profile.activity_status is not None:
+        persona_name = Path(args.persona).stem.replace("_", " ").title()
+        condition_name = {
+            "autonomous": "Autonomous",
+            "interactive": "Interactive",
+            "advice": "Advice only",
+        }[args.condition]
+        mode_explanation = {
+            "autonomous": "I'll make settings changes without asking.",
+            "interactive": "I'll pause for clarification when needed.",
+            "advice": "I'll explain steps; you make the changes.",
+        }[args.condition]
+        welcome = [
+            f"Hello! Selected: {persona_name} profile + {condition_name} mode.",
+            "The profile sets privacy goals; the mode sets how I act.",
+            mode_explanation,
+            "Let's get started.",
+        ]
+        os_profile.activity_status("\n".join(welcome))
+
     if args.countdown:
         print(f"Starting in {args.countdown}s - minimize this window now.")
         time.sleep(args.countdown)
@@ -382,8 +430,13 @@ def main(os_profile: OSProfile, doc: str):
             notes = [b.thinking for b in response.content if b.type == "thinking" and b.thinking]
             if notes:
                 print(f"[{steps}] thinking: {notes[-1][:200]}")
-            if text_of(response):
-                print(f"[{steps}] Claude: {text_of(response)}")
+                if os_profile.activity_status is not None:
+                    os_profile.activity_status(f"[{steps}] Reviewing the screen")
+            response_text = text_of(response)
+            if response_text:
+                print(f"[{steps}] Claude: {response_text}")
+                if os_profile.activity_status is not None:
+                    os_profile.activity_status(f"[{steps}] Claude: {response_text}")
 
             messages.append({"role": "assistant", "content": response.content})
 

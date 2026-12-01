@@ -12,6 +12,7 @@ permissions in System Settings before running.
 Emergency stop: move the mouse into any screen corner, or press Ctrl+C.
 """
 
+import atexit
 import sys
 from pathlib import Path
 
@@ -25,6 +26,7 @@ load_dotenv(Path(__file__).with_name(".env"))
 import pyautogui
 
 import agent_core
+from macos_typing_overlay import MacTypingOverlay
 
 
 def vscroll(notches: int):
@@ -35,8 +37,14 @@ def hscroll(notches: int):
     pyautogui.hscroll(-notches)
 
 
+typing_overlay = MacTypingOverlay()
+atexit.register(typing_overlay.close)
+
 MACOS = agent_core.OSProfile(tag="macos", name="macOS",
-                             vscroll=vscroll, hscroll=hscroll, win_key="command")
+                             vscroll=vscroll, hscroll=hscroll, win_key="command",
+                             type_text=typing_overlay.write,
+                             cursor_status=typing_overlay.show,
+                             activity_status=typing_overlay.activity)
 
 if __name__ == "__main__":
     agent_core.main(MACOS, __doc__)
